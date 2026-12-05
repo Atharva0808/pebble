@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pebble"
-version = "0.1.0"
-description = "A 120M parameter Mamba-2 SLM built from scratch"
+version = "0.2.0"
+description = "A ~24M parameter Mamba-2 (SSD) SLM built from scratch in pure PyTorch"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -15,7 +15,6 @@ dependencies = [
     "tokenizers>=0.19.0",
     "datasets>=2.18.0",
     "wandb>=0.16.0",
-    "polars>=0.20.0",
     "tqdm>=4.66.0",
 ]
 

@@ -1,0 +1,6 @@
+{
+  "include": ["ml"],
+  "exclude": ["web", ".venv", "**/__pycache__"],
+  "extraPaths": ["ml"],
+  "typeCheckingMode": "basic"
+}

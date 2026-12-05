@@ -7,50 +7,24 @@ Evaluates the trained Pebble model on standard NLP benchmarks:
   - LAMBADA (long-range dependencies)
 
 Usage:
-    python benchmark.py --checkpoint checkpoints/checkpoint_latest.pt \
-                        --tokenizer data/tokenizer.json
+    python benchmark.py --checkpoint checkpoints/best.pt
 """
 
 import argparse
 import json
 import math
-import time
+import sys
 from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 
-try:
-    from datasets import load_dataset
-except ImportError:
-    import os
-    os.system("pip install datasets")
-    from datasets import load_dataset
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from pebble.config import PebbleConfig
-from pebble.model import PebbleLMHeadModel
+from datasets import load_dataset  # type: ignore[import-not-found]
+
 from pebble.tokenizer import PebbleTokenizer
-from pebble.utils import get_device
-
-
-def load_model(checkpoint_path: str, device: torch.device):
-    """Load model from checkpoint."""
-    config_path = Path(checkpoint_path).parent / "config.json"
-    if config_path.exists():
-        with open(config_path) as f:
-            config_dict = json.load(f)
-        config = PebbleConfig(**{
-            k: v for k, v in config_dict.items()
-            if k in PebbleConfig.__dataclass_fields__
-        })
-    else:
-        config = PebbleConfig()
-
-    model = PebbleLMHeadModel(config).to(device)
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    return model, config
+from pebble.utils import get_device, load_model_for_inference
 
 
 @torch.no_grad()
@@ -77,7 +51,7 @@ def eval_perplexity(model, tokenizer, device, max_samples=100, seq_len=512):
         input_ids = torch.tensor([ids[:-1]], dtype=torch.long, device=device)
         labels = torch.tensor([ids[1:]], dtype=torch.long, device=device)
 
-        result = model(input_ids=input_ids, labels=labels)
+        result = model(input_ids=input_ids, targets=labels)
         loss = result["loss"].item()
 
         if not math.isnan(loss) and not math.isinf(loss):
@@ -230,8 +204,9 @@ def run_benchmarks(args):
     print("  PEBBLE — Benchmark Suite")
     print("=" * 60)
 
-    model, config = load_model(args.checkpoint, device)
-    tokenizer = PebbleTokenizer(args.tokenizer)
+    model, config, _ = load_model_for_inference(args.checkpoint, device)
+    tok_path = args.tokenizer or str(Path(args.checkpoint).parent / "tokenizer.json")
+    tokenizer = PebbleTokenizer(tok_path)
 
     param_count = model.count_parameters()
     print(f"  Model:      {param_count / 1e6:.1f}M parameters")
@@ -271,8 +246,9 @@ def run_benchmarks(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Benchmark the Pebble model.")
-    parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--tokenizer", type=str, required=True)
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/best.pt")
+    parser.add_argument("--tokenizer", type=str, default=None,
+                        help="Defaults to tokenizer.json next to the checkpoint.")
     parser.add_argument("--max_samples", type=int, default=200)
     args = parser.parse_args()
 

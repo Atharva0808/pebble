@@ -1,132 +1,112 @@
 """
 PEBBLE Tokenizer.
 
-Trains and loads a custom Byte-Pair Encoding (BPE) tokenizer
-optimized for general-purpose text. Uses HuggingFace's fast
-tokenizers library for production-grade performance.
+Trains and loads a byte-level BPE tokenizer (HuggingFace `tokenizers`).
+
+Special tokens (fixed ids):
+    0 <pad>   1 <bos>   2 <eos>   3 <unk>
+
+Convention used everywhere in Pebble:
+    * Training documents are encoded as   <bos> text <eos>
+    * Prompts are encoded as              <bos> text          (NO trailing <eos>)
 """
 
-import json
-from pathlib import Path
-from typing import Optional, Union
+from __future__ import annotations
 
-from tokenizers import Tokenizer, models, pre_tokenizers, trainers, decoders, processors
+from typing import Iterable, Optional
+
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, processors, trainers
+
+SPECIAL_TOKENS = ["<pad>", "<bos>", "<eos>", "<unk>"]
+PAD_ID, BOS_ID, EOS_ID, UNK_ID = 0, 1, 2, 3
+
+
+def _new_bpe_tokenizer() -> Tokenizer:
+    tok = Tokenizer(models.BPE(unk_token="<unk>"))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    # No post-processor: BOS/EOS are added explicitly by callers so a prompt
+    # can never accidentally end with <eos>.
+    return tok
+
+
+def _trainer(vocab_size: int, min_frequency: int) -> trainers.BpeTrainer:
+    return trainers.BpeTrainer(
+        vocab_size=vocab_size,
+        min_frequency=min_frequency,
+        special_tokens=SPECIAL_TOKENS,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+        show_progress=True,
+    )
+
+
+def train_tokenizer_from_iterator(
+    texts: Iterable[str],
+    vocab_size: int = 8192,
+    save_path: str = "tokenizer.json",
+    min_frequency: int = 2,
+    length: Optional[int] = None,
+) -> Tokenizer:
+    """Train a byte-level BPE tokenizer from an in-memory iterator of strings."""
+    tok = _new_bpe_tokenizer()
+    tok.train_from_iterator(texts, trainer=_trainer(vocab_size, min_frequency), length=length)
+    tok.save(save_path)
+    print(f"[Pebble] Tokenizer saved to {save_path} (vocab_size={tok.get_vocab_size()})")
+    return tok
 
 
 def train_tokenizer(
     data_files: list[str],
-    vocab_size: int = 32000,
+    vocab_size: int = 8192,
     save_path: str = "tokenizer.json",
     min_frequency: int = 2,
 ) -> Tokenizer:
-    """Train a custom BPE tokenizer from scratch.
-
-    Args:
-        data_files: List of paths to text files for training.
-        vocab_size: Target vocabulary size.
-        save_path: Where to save the trained tokenizer.
-        min_frequency: Minimum frequency for a token to be included.
-
-    Returns:
-        The trained Tokenizer instance.
-    """
-    # Initialize a BPE tokenizer
-    tokenizer = Tokenizer(models.BPE(unk_token="<unk>"))
-
-    # Pre-tokenization: split on whitespace and punctuation (GPT-2 style)
-    tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-
-    # Decoder: byte-level for roundtrip consistency
-    tokenizer.decoder = decoders.ByteLevel()
-
-    # Post-processor: add BOS/EOS
-    tokenizer.post_processor = processors.TemplateProcessing(
-        single="<bos> $A <eos>",
-        pair="<bos> $A <eos> <bos> $B:1 <eos>:1",
-        special_tokens=[
-            ("<bos>", 1),
-            ("<eos>", 2),
-        ],
-    )
-
-    # Define the trainer
-    special_tokens = ["<pad>", "<bos>", "<eos>", "<unk>"]
-    trainer = trainers.BpeTrainer(
-        vocab_size=vocab_size,
-        min_frequency=min_frequency,
-        special_tokens=special_tokens,
-        show_progress=True,
-    )
-
-    # Train
-    tokenizer.train(files=data_files, trainer=trainer)
-
-    # Save
-    tokenizer.save(save_path)
-    print(f"[Pebble] Tokenizer saved to {save_path} (vocab_size={tokenizer.get_vocab_size()})")
-
-    return tokenizer
+    """Train a byte-level BPE tokenizer from text files."""
+    tok = _new_bpe_tokenizer()
+    tok.train(files=data_files, trainer=_trainer(vocab_size, min_frequency))
+    tok.save(save_path)
+    print(f"[Pebble] Tokenizer saved to {save_path} (vocab_size={tok.get_vocab_size()})")
+    return tok
 
 
 class PebbleTokenizer:
-    """Wrapper around the HuggingFace fast tokenizer for Pebble."""
+    """Thin wrapper around a HuggingFace fast tokenizer."""
 
     def __init__(self, tokenizer_path: str):
+        self.path = tokenizer_path
         self.tokenizer = Tokenizer.from_file(tokenizer_path)
-        self.pad_token_id = 0
-        self.bos_token_id = 1
-        self.eos_token_id = 2
+        # Legacy tokenizers (32k) shipped a <bos> $A <eos> post-processor; disable it
+        # so encode() is always "raw" and BOS/EOS placement is explicit.
+        self.tokenizer.post_processor = processors.Sequence([])
+        self.pad_token_id = PAD_ID
+        self.bos_token_id = BOS_ID
+        self.eos_token_id = EOS_ID
 
     @property
     def vocab_size(self) -> int:
         return self.tokenizer.get_vocab_size()
 
-    def encode(
-        self,
-        text: str,
-        add_special_tokens: bool = True,
-        max_length: Optional[int] = None,
-    ) -> list[int]:
-        """Encode a string into token IDs."""
-        encoding = self.tokenizer.encode(text, add_special_tokens=add_special_tokens)
-        ids = encoding.ids
+    def encode(self, text: str, add_special_tokens: bool = False,
+               max_length: Optional[int] = None) -> list[int]:
+        """Encode text. With add_special_tokens=True you get <bos> ids <eos> (documents)."""
+        ids = self.tokenizer.encode(text, add_special_tokens=False).ids
+        if add_special_tokens:
+            ids = [self.bos_token_id] + ids + [self.eos_token_id]
         if max_length is not None:
             ids = ids[:max_length]
         return ids
 
+    def encode_document(self, text: str) -> list[int]:
+        """<bos> text <eos> — the format used for training data."""
+        return self.encode(text, add_special_tokens=True)
+
+    def encode_prompt(self, text: str) -> list[int]:
+        """<bos> text — the format used for generation (never ends with <eos>)."""
+        return [self.bos_token_id] + self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def encode_batch_documents(self, texts: list[str]) -> list[list[int]]:
+        encs = self.tokenizer.encode_batch(texts, add_special_tokens=False)
+        return [[self.bos_token_id] + e.ids + [self.eos_token_id] for e in encs]
+
     def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
-        """Decode token IDs back into a string."""
         return self.tokenizer.decode(ids, skip_special_tokens=skip_special_tokens)
-
-    def batch_encode(
-        self,
-        texts: list[str],
-        max_length: int = 2048,
-        padding: bool = True,
-        add_special_tokens: bool = True,
-    ) -> dict:
-        """Batch encode multiple strings with padding.
-
-        Returns:
-            dict with 'input_ids' and 'attention_mask' (list of lists).
-        """
-        encodings = self.tokenizer.encode_batch(
-            texts, add_special_tokens=add_special_tokens
-        )
-
-        all_ids = []
-        all_masks = []
-
-        for enc in encodings:
-            ids = enc.ids[:max_length]
-            mask = [1] * len(ids)
-
-            if padding:
-                pad_len = max_length - len(ids)
-                ids = ids + [self.pad_token_id] * pad_len
-                mask = mask + [0] * pad_len
-
-            all_ids.append(ids)
-            all_masks.append(mask)
-
-        return {"input_ids": all_ids, "attention_mask": all_masks}

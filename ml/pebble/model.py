@@ -1,14 +1,20 @@
 """
 PEBBLE Model Architecture.
 
-Implements the Mamba-2 Selective State Space Model in pure PyTorch.
-This is the core of the project — a complete, from-scratch implementation
-of the SSM architecture with:
-  - RMSNorm (pre-norm residual blocks)
-  - Selective Scan (the heart of Mamba)
-  - Causal 1D Convolution
-  - Gated output projection
+A from-scratch, pure-PyTorch implementation of the **Mamba-2** block
+(State Space Duality, "SSD"; Dao & Gu, 2024):
+
+  - Single fused input projection  →  [z | x | B | C | dt]
+  - Depthwise causal Conv1D over [x | B | C]
+  - Multi-head selective SSM with a *scalar* decay A per head
+  - Chunked SSD scan: intra-chunk attention-like matmuls + inter-chunk
+    state passing. Fully parallel over the sequence (no Python time loop),
+    and evaluated in fp32 for numerical stability under bf16 autocast.
+  - O(1)-memory recurrent `step()` for autoregressive generation.
+  - Gated RMSNorm before the output projection.
 """
+
+from __future__ import annotations
 
 import math
 from typing import Optional
@@ -16,6 +22,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 
 from .config import PebbleConfig
 
@@ -26,278 +33,291 @@ from .config import PebbleConfig
 
 
 class RMSNorm(nn.Module):
-    """Root Mean Square Layer Normalization.
+    """Root Mean Square LayerNorm, computed in fp32 for stability."""
 
-    More efficient than LayerNorm — skips the mean-centering step.
-    Used in Llama, Mamba-2, and other modern architectures.
-    """
-
-    def __init__(self, d_model: int, eps: float = 1e-5):
+    def __init__(self, d: int, eps: float = 1e-5):
         super().__init__()
         self.eps = eps
-        self.weight = nn.Parameter(torch.ones(d_model))
+        self.weight = nn.Parameter(torch.ones(d))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return x * rms * self.weight
+        dtype = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (x * self.weight.float()).to(dtype)
+
+
+class RMSNormGated(nn.Module):
+    """Mamba-2 gated norm: RMSNorm(y * SiLU(z)) * weight (fp32 internally)."""
+
+    def __init__(self, d: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d))
+
+    def forward(self, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+        y = y.float() * F.silu(z.float())
+        y = y * torch.rsqrt(y.pow(2).mean(-1, keepdim=True) + self.eps)
+        return y * self.weight.float()
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Selective Scan (The Core SSM Operation)
+# SSD: Chunked State-Space Duality scan
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-def selective_scan(
-    x: torch.Tensor,
-    delta: torch.Tensor,
+def segsum(x: torch.Tensor) -> torch.Tensor:
+    """Stable segment sum.
+
+    For x of shape (..., T) returns (..., T, T) with
+        out[..., i, j] = sum_{k=j+1}^{i} x[..., k]   for i >= j
+                       = -inf                         for i <  j
+    so that exp(segsum(log_a)) is the lower-triangular cumulative decay matrix.
+    """
+    T = x.size(-1)
+    x = x.unsqueeze(-1).expand(*x.shape, T)  # [..., i, j] = x[..., i]
+    strict = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device), diagonal=-1)
+    x = x.masked_fill(~strict, 0.0)
+    x_segsum = torch.cumsum(x, dim=-2)
+    causal = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device), diagonal=0)
+    return x_segsum.masked_fill(~causal, float("-inf"))
+
+
+def ssd_chunked(
+    X: torch.Tensor,
     A: torch.Tensor,
     B: torch.Tensor,
     C: torch.Tensor,
-    D: torch.Tensor,
-) -> torch.Tensor:
-    """Selective scan operation — the heart of the Mamba architecture.
+    chunk_size: int,
+    initial_states: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked SSD scan (the "ssd_minimal" algorithm from the Mamba-2 paper).
 
-    Implements the discretized state-space recurrence:
-        h_t = Ā * h_{t-1} + B̄ * x_t
-        y_t = C_t · h_t + D · x_t
-
-    where Ā = exp(Δ · A) and B̄ = Δ · B (Zero-Order Hold discretization).
+    Computes the selective SSM recurrence
+        h_t = exp(A_t) * h_{t-1} + B_t ⊗ X_t
+        y_t = C_t · h_t
+    for every head in parallel using matmuls.
 
     Args:
-        x:     (batch, seq_len, d_inner)   Input signal.
-        delta: (batch, seq_len, d_inner)   Step sizes (input-dependent).
-        A:     (d_inner, d_state)          State transition matrix (negative, log-space input).
-        B:     (batch, seq_len, d_state)   Input-dependent input matrix.
-        C:     (batch, seq_len, d_state)   Input-dependent output matrix.
-        D:     (d_inner,)                  Skip connection (residual).
+        X: (b, l, h, p)  input, already multiplied by dt.
+        A: (b, l, h)     log-decay, already multiplied by dt (A*dt, negative).
+        B: (b, l, h, n)
+        C: (b, l, h, n)
+        chunk_size: block length; l is zero-padded to a multiple of it.
+        initial_states: optional (b, h, p, n) starting state.
 
     Returns:
-        y:     (batch, seq_len, d_inner)   Output signal.
+        Y: (b, l, h, p) and final_state: (b, h, p, n).
     """
-    batch, seq_len, d_inner = x.shape
-    d_state = A.shape[1]
+    b, l, h, p = X.shape
+    n = B.shape[-1]
 
-    # ── Discretization (Zero-Order Hold) ───────────────────────────────
-    # Ā = exp(Δ · A), where A is already negative for stability
-    delta_A = torch.exp(
-        delta.unsqueeze(-1) * A.unsqueeze(0).unsqueeze(0)
-    )  # (B, L, d_inner, d_state)
+    pad = (-l) % chunk_size
+    if pad:
+        # Zero padding is exact: A=0 → decay 1 (state passes through), B=X=0 → no input.
+        X = F.pad(X, (0, 0, 0, 0, 0, pad))
+        A = F.pad(A, (0, 0, 0, pad))
+        B = F.pad(B, (0, 0, 0, 0, 0, pad))
+        C = F.pad(C, (0, 0, 0, 0, 0, pad))
+    T = X.shape[1]
+    c = T // chunk_size
 
-    # B̄·x = Δ · B · x
-    delta_B_x = (
-        delta.unsqueeze(-1) * B.unsqueeze(2) * x.unsqueeze(-1)
-    )  # (B, L, d_inner, d_state)
+    X = X.reshape(b, c, chunk_size, h, p)
+    B = B.reshape(b, c, chunk_size, h, n)
+    C = C.reshape(b, c, chunk_size, h, n)
+    A = A.reshape(b, c, chunk_size, h).permute(0, 3, 1, 2)  # (b, h, c, l)
+    A_cumsum = torch.cumsum(A, dim=-1)                      # (b, h, c, l)
 
-    # ── Sequential Scan ────────────────────────────────────────────────
-    # h_t = Ā_t * h_{t-1} + B̄_t * x_t
-    h = torch.zeros(
-        batch, d_inner, d_state, device=x.device, dtype=x.dtype
-    )
-    outputs = []
+    # 1) Intra-chunk outputs (quadratic "attention" form inside each block)
+    Lmat = torch.exp(segsum(A))                              # (b, h, c, l, s)
+    CB = torch.einsum("bclhn,bcshn->bchls", C, B)            # (b, c, h, l, s)
+    Y_diag = torch.einsum("bchls,bcshp->bclhp", CB * Lmat.permute(0, 2, 1, 3, 4), X)
 
-    for t in range(seq_len):
-        h = delta_A[:, t] * h + delta_B_x[:, t]
-        y_t = (h * C[:, t].unsqueeze(1)).sum(dim=-1)  # (B, d_inner)
-        outputs.append(y_t)
+    # 2) State at the end of each chunk (from that chunk's inputs only)
+    decay_states = torch.exp(A_cumsum[..., -1:] - A_cumsum)  # (b, h, c, l)
+    Xd = X * decay_states.permute(0, 2, 3, 1).unsqueeze(-1)  # (b, c, l, h, p)
+    states = torch.einsum("bclhn,bclhp->bchpn", B, Xd)       # (b, c, h, p, n)
 
-    y = torch.stack(outputs, dim=1)  # (B, L, d_inner)
+    # 3) Inter-chunk recurrence on the chunk states
+    if initial_states is None:
+        initial_states = torch.zeros_like(states[:, :1])
+    else:
+        initial_states = initial_states.unsqueeze(1).to(states.dtype)
+    states = torch.cat([initial_states, states], dim=1)      # (b, c+1, h, p, n)
+    decay_chunk = torch.exp(segsum(F.pad(A_cumsum[..., -1], (1, 0))))  # (b, h, c+1, c+1)
+    new_states = torch.einsum("bhzc,bchpn->bzhpn", decay_chunk, states)
+    states, final_state = new_states[:, :-1], new_states[:, -1]
 
-    # ── Skip Connection ────────────────────────────────────────────────
-    y = y + x * D.unsqueeze(0).unsqueeze(0)
+    # 4) Contribution of carried-in states to each position's output
+    state_decay_out = torch.exp(A_cumsum).permute(0, 2, 3, 1).unsqueeze(-1)  # (b, c, l, h, 1)
+    Y_off = torch.einsum("bclhn,bchpn->bclhp", C, states) * state_decay_out
 
-    return y
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Mamba Block
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-
-class MambaBlock(nn.Module):
-    """A single Mamba block.
-
-    Architecture:
-        x ─→ in_proj ─→ split(x, z) ─→ conv1d(x) ─→ SiLU(x) ─→ SSM(x)
-                                         z ─→ SiLU(z)
-                                         y = x * z ─→ out_proj ─→ output
-    """
-
-    def __init__(self, config: PebbleConfig):
-        super().__init__()
-        self.config = config
-        d_model = config.d_model
-        d_inner = config.d_inner
-        d_state = config.d_state
-        d_conv = config.d_conv
-        dt_rank = config.dt_rank
-
-        # ── Projections ────────────────────────────────────────────────
-        # Projects d_model → 2 * d_inner (split into x and gate z)
-        self.in_proj = nn.Linear(d_model, d_inner * 2, bias=config.bias)
-
-        # ── Causal Convolution ─────────────────────────────────────────
-        # Depthwise 1D conv for local context mixing
-        self.conv1d = nn.Conv1d(
-            in_channels=d_inner,
-            out_channels=d_inner,
-            kernel_size=d_conv,
-            groups=d_inner,
-            padding=d_conv - 1,
-            bias=True,
-        )
-
-        # ── SSM Parameter Projections ──────────────────────────────────
-        # Projects d_inner → dt_rank + 2*d_state (for delta, B, C)
-        self.x_proj = nn.Linear(
-            d_inner, dt_rank + d_state * 2, bias=False
-        )
-
-        # Delta (step size) projection: dt_rank → d_inner
-        self.dt_proj = nn.Linear(dt_rank, d_inner, bias=True)
-
-        # ── Learnable SSM Parameters ───────────────────────────────────
-        # A: State transition matrix (stored in log-space for stability)
-        A = torch.arange(1, d_state + 1, dtype=torch.float32).repeat(d_inner, 1)
-        self.A_log = nn.Parameter(torch.log(A))
-
-        # D: Skip connection coefficient
-        self.D = nn.Parameter(torch.ones(d_inner))
-
-        # ── Output Projection ─────────────────────────────────────────
-        self.out_proj = nn.Linear(d_inner, d_model, bias=config.bias)
-        # Flag for scaled initialization (GPT-2/3 technique)
-        self.out_proj._is_residual = True
-
-        # Initialize dt bias for proper step-size range [0.001, 0.1]
-        self._init_dt_bias()
-
-    def _init_dt_bias(self):
-        """Initialize dt_proj bias so initial step sizes are in [0.001, 0.1]."""
-        dt_init_floor = 1e-4
-        dt = torch.exp(
-            torch.rand(self.config.d_inner)
-            * (math.log(0.1) - math.log(0.001))
-            + math.log(0.001)
-        ).clamp(min=dt_init_floor)
-        inv_dt = dt + torch.log(-torch.expm1(-dt))
-        with torch.no_grad():
-            self.dt_proj.bias.copy_(inv_dt)
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        cache: Optional[dict] = None,
-    ) -> torch.Tensor:
-        """
-        Args:
-            x:     (batch, seq_len, d_model)
-            cache: Optional dict for autoregressive generation.
-
-        Returns:
-            output: (batch, seq_len, d_model)
-        """
-        batch, seq_len, _ = x.shape
-        d_state = self.config.d_state
-        dt_rank = self.config.dt_rank
-
-        # ── Input Projection & Split ───────────────────────────────────
-        xz = self.in_proj(x)  # (B, L, 2 * d_inner)
-        x_branch, z = xz.chunk(2, dim=-1)  # each (B, L, d_inner)
-
-        # ── Causal Convolution ─────────────────────────────────────────
-        if cache is not None and "conv_state" in cache:
-            # Inference mode: single-step with cached conv state
-            conv_state = cache["conv_state"]
-            conv_state = torch.roll(conv_state, shifts=-1, dims=-1)
-            conv_state[:, :, -1] = x_branch.squeeze(1)
-            cache["conv_state"] = conv_state
-            x_branch = (conv_state * self.conv1d.weight.squeeze(1)).sum(dim=-1)
-            x_branch = x_branch + self.conv1d.bias
-            x_branch = x_branch.unsqueeze(1)
-        else:
-            # Training mode: full causal convolution
-            x_conv = x_branch.transpose(1, 2)  # (B, d_inner, L)
-            x_conv = self.conv1d(x_conv)[:, :, :seq_len]  # causal trim
-            x_branch = x_conv.transpose(1, 2)  # (B, L, d_inner)
-
-        x_branch = F.silu(x_branch)
-
-        # ── SSM Parameters ─────────────────────────────────────────────
-        x_ssm = self.x_proj(x_branch)  # (B, L, dt_rank + 2*d_state)
-        delta, B, C = x_ssm.split(
-            [dt_rank, d_state, d_state], dim=-1
-        )
-
-        # Project delta to full inner dimension + softplus for positivity
-        delta = F.softplus(self.dt_proj(delta))  # (B, L, d_inner)
-
-        # A is stored in log-space; negate for stability (eigenvalues < 0)
-        A = -torch.exp(self.A_log.float())  # (d_inner, d_state)
-
-        # ── Selective Scan ─────────────────────────────────────────────
-        if cache is not None and "ssm_state" in cache:
-            # Single-step recurrence for generation
-            h = cache["ssm_state"]
-            delta_t = delta.squeeze(1)  # (B, d_inner)
-            B_t = B.squeeze(1)          # (B, d_state)
-            C_t = C.squeeze(1)          # (B, d_state)
-            x_t = x_branch.squeeze(1)   # (B, d_inner)
-
-            delta_A = torch.exp(delta_t.unsqueeze(-1) * A)  # (B, d_inner, d_state)
-            delta_B_x = (
-                delta_t.unsqueeze(-1) * B_t.unsqueeze(1) * x_t.unsqueeze(-1)
-            )
-            h = delta_A * h + delta_B_x
-            y = (h * C_t.unsqueeze(1)).sum(dim=-1)  # (B, d_inner)
-            y = y + x_t * self.D
-            y = y.unsqueeze(1)  # (B, 1, d_inner)
-            cache["ssm_state"] = h
-        else:
-            y = selective_scan(x_branch, delta, A, B, C, self.D)
-
-        # ── Gated Output ───────────────────────────────────────────────
-        y = y * F.silu(z)
-        output = self.out_proj(y)  # (B, L, d_model)
-
-        return output
+    Y = (Y_diag + Y_off).reshape(b, T, h, p)[:, :l]
+    return Y, final_state
 
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Residual Block
+# Mamba-2 Block
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
-class ResidualBlock(nn.Module):
-    """Pre-norm residual block: Norm → Mamba → Add.
+class Mamba2Block(nn.Module):
+    """A single Mamba-2 mixer.
 
-    Uses residual scaling (1/√n_layers) for stable training at depth,
-    following GPT-3 and PaLM methodology.
+        u ─→ in_proj ─→ [z | xBC | dt]
+                xBC ─→ causal conv1d ─→ SiLU ─→ [x | B | C]
+                (x, dt, B, C) ─→ SSD scan (+ D skip) ─→ y
+                RMSNormGated(y, z) ─→ out_proj ─→ output
     """
 
     def __init__(self, config: PebbleConfig, layer_idx: int = 0):
         super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        cfg = config
+
+        self.in_proj = nn.Linear(cfg.d_model, cfg.in_proj_dim, bias=cfg.bias)
+        self.conv1d = nn.Conv1d(
+            cfg.conv_dim, cfg.conv_dim,
+            kernel_size=cfg.d_conv, groups=cfg.conv_dim, bias=True,
+            padding=0,  # causal padding is applied manually
+        )
+
+        # dt bias: softplus^{-1} of dt ~ LogUniform[dt_min, dt_max]
+        dt = torch.exp(
+            torch.rand(cfg.nheads) * (math.log(cfg.dt_max) - math.log(cfg.dt_min))
+            + math.log(cfg.dt_min)
+        ).clamp(min=cfg.dt_init_floor)
+        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
+
+        # Scalar decay per head, stored in log-space: A = -exp(A_log)
+        A = torch.empty(cfg.nheads).uniform_(cfg.A_init_min, cfg.A_init_max)
+        self.A_log = nn.Parameter(torch.log(A))
+        self.D = nn.Parameter(torch.ones(cfg.nheads))
+        for p in (self.dt_bias, self.A_log, self.D):
+            setattr(p, "_no_weight_decay", True)
+
+        self.norm = RMSNormGated(cfg.d_inner, eps=cfg.rms_norm_eps)
+        self.out_proj = nn.Linear(cfg.d_inner, cfg.d_model, bias=cfg.bias)
+        setattr(self.out_proj, "_is_residual", True)  # scaled init (GPT-2)
+
+    # ── helpers ────────────────────────────────────────────────────────
+    def _split_xbc(self, xBC: torch.Tensor):
+        cfg = self.config
+        gn = cfg.ngroups * cfg.d_state
+        return torch.split(xBC, [cfg.d_inner, gn, gn], dim=-1)
+
+    def _expand_groups(self, t: torch.Tensor, head_dim: int) -> torch.Tensor:
+        """(…, G, N) → (…, H, N) by repeating each group over its heads."""
+        rep = self.config.nheads // self.config.ngroups
+        return t if rep == 1 else t.repeat_interleave(rep, dim=head_dim)
+
+    # ── parallel (training / prefill) path ─────────────────────────────
+    def forward(self, u: torch.Tensor, cache: Optional[dict] = None) -> torch.Tensor:
+        """
+        Args:
+            u: (batch, seq_len, d_model)
+            cache: optional {"conv_state", "ssm_state"}; if given it is used as
+                the initial state and updated in place (prefill / step).
+        """
+        if cache is not None and u.shape[1] == 1:
+            return self.step(u, cache)
+
+        cfg = self.config
+        bsz, L, _ = u.shape
+
+        zxbcdt = self.in_proj(u)
+        z, xBC, dt = torch.split(zxbcdt, [cfg.d_inner, cfg.conv_dim, cfg.nheads], dim=-1)
+
+        # Causal depthwise conv; left context = zeros or the cached last inputs
+        xBC_t = xBC.transpose(1, 2)  # (b, conv_dim, L)
+        if cache is not None:
+            prev = cache["conv_state"][:, :, 1:].to(xBC_t.dtype)
+        else:
+            prev = xBC_t.new_zeros(bsz, cfg.conv_dim, cfg.d_conv - 1)
+        xin = torch.cat([prev, xBC_t], dim=-1)
+        if cache is not None:
+            cache["conv_state"] = xin[:, :, -cfg.d_conv:].to(cache["conv_state"].dtype).contiguous()
+        xBC = F.conv1d(xin, self.conv1d.weight, self.conv1d.bias, groups=cfg.conv_dim)
+        xBC = F.silu(xBC.transpose(1, 2))  # (b, L, conv_dim)
+        x, Bm, Cm = self._split_xbc(xBC)
+
+        # SSD scan in fp32 regardless of autocast
+        with torch.autocast(device_type=u.device.type, enabled=False):
+            x = x.float().reshape(bsz, L, cfg.nheads, cfg.headdim)
+            dt = F.softplus(dt.float() + self.dt_bias.float())          # (b, L, h)
+            A = -torch.exp(self.A_log.float())                           # (h,)
+            Bm = self._expand_groups(Bm.float().reshape(bsz, L, cfg.ngroups, cfg.d_state), 2)
+            Cm = self._expand_groups(Cm.float().reshape(bsz, L, cfg.ngroups, cfg.d_state), 2)
+            init = cache["ssm_state"] if cache is not None else None
+            y, final_state = ssd_chunked(
+                x * dt.unsqueeze(-1), A * dt, Bm, Cm, cfg.chunk_size, init
+            )
+            y = y + x * self.D.float().view(1, 1, -1, 1)
+            y = y.reshape(bsz, L, cfg.d_inner)
+        if cache is not None:
+            cache["ssm_state"] = final_state
+
+        y = self.norm(y, z)
+        return self.out_proj(y)
+
+    # ── recurrent (generation) path ────────────────────────────────────
+    def step(self, u: torch.Tensor, cache: dict) -> torch.Tensor:
+        """Single-token recurrent update. u: (batch, 1, d_model)."""
+        cfg = self.config
+        bsz = u.shape[0]
+
+        zxbcdt = self.in_proj(u.squeeze(1))
+        z, xBC, dt = torch.split(zxbcdt, [cfg.d_inner, cfg.conv_dim, cfg.nheads], dim=-1)
+
+        conv_state = torch.roll(cache["conv_state"], shifts=-1, dims=-1)
+        conv_state[:, :, -1] = xBC.to(conv_state.dtype)
+        cache["conv_state"] = conv_state
+        xBC = (conv_state.to(xBC.dtype) * self.conv1d.weight.squeeze(1)).sum(-1) + self.conv1d.bias
+        xBC = F.silu(xBC)
+        x, Bm, Cm = self._split_xbc(xBC)
+
+        with torch.autocast(device_type=u.device.type, enabled=False):
+            x = x.float().reshape(bsz, cfg.nheads, cfg.headdim)
+            dt = F.softplus(dt.float() + self.dt_bias.float())           # (b, h)
+            A = -torch.exp(self.A_log.float())
+            dA = torch.exp(dt * A)                                       # (b, h)
+            Bm = self._expand_groups(Bm.float().reshape(bsz, cfg.ngroups, cfg.d_state), 1)
+            Cm = self._expand_groups(Cm.float().reshape(bsz, cfg.ngroups, cfg.d_state), 1)
+            h = cache["ssm_state"]                                       # (b, h, p, n)
+            h = h * dA[:, :, None, None] + (dt.unsqueeze(-1) * x).unsqueeze(-1) * Bm.unsqueeze(2)
+            cache["ssm_state"] = h
+            y = torch.einsum("bhpn,bhn->bhp", h, Cm) + x * self.D.float().view(1, -1, 1)
+            y = y.reshape(bsz, 1, cfg.d_inner)
+
+        y = self.norm(y, z.unsqueeze(1))
+        return self.out_proj(y)
+
+
+# Backwards-compatible alias
+MambaBlock = Mamba2Block
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Residual Block & Backbone
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+
+class ResidualBlock(nn.Module):
+    """Pre-norm residual block: x + Mamba2(RMSNorm(x))."""
+
+    def __init__(self, config: PebbleConfig, layer_idx: int = 0):
+        super().__init__()
         self.norm = RMSNorm(config.d_model, eps=config.rms_norm_eps)
-        self.mamba = MambaBlock(config)
-        # Scale residuals by 1/√n_layers for stable deep training
-        self.residual_scale = 1.0 / math.sqrt(config.n_layers)
+        self.mamba = Mamba2Block(config, layer_idx=layer_idx)
+        self.drop = nn.Dropout(config.dropout) if config.dropout > 0 else nn.Identity()
 
-    def forward(
-        self, x: torch.Tensor, cache: Optional[dict] = None
-    ) -> torch.Tensor:
-        return x + self.residual_scale * self.mamba(self.norm(x), cache=cache)
-
-
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Full Model
-# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    def forward(self, x: torch.Tensor, cache: Optional[dict] = None) -> torch.Tensor:
+        return x + self.drop(self.mamba(self.norm(x), cache=cache))
 
 
 class PebbleModel(nn.Module):
-    """The Pebble backbone: Embedding → N × ResidualBlock → FinalNorm.
-
-    Supports gradient checkpointing for memory-efficient training
-    on resource-constrained hardware (Kaggle T4, etc.).
-    """
+    """Embedding → N × ResidualBlock → final RMSNorm."""
 
     def __init__(self, config: PebbleConfig):
         super().__init__()
@@ -311,135 +331,102 @@ class PebbleModel(nn.Module):
         self.drop = nn.Dropout(config.dropout) if config.dropout > 0 else nn.Identity()
 
     def enable_gradient_checkpointing(self):
-        """Enable gradient checkpointing: trades compute for ~60% memory savings."""
         self.gradient_checkpointing = True
 
     def disable_gradient_checkpointing(self):
-        """Disable gradient checkpointing for inference."""
         self.gradient_checkpointing = False
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        cache: Optional[list] = None,
-    ) -> torch.Tensor:
-        """
-        Args:
-            input_ids: (batch, seq_len) — token indices.
-            cache: Optional list of per-layer cache dicts for generation.
-
-        Returns:
-            hidden_states: (batch, seq_len, d_model)
-        """
-        x = self.embedding(input_ids)
-        x = self.drop(x)
-
+    def forward(self, input_ids: torch.Tensor, cache: Optional[list] = None) -> torch.Tensor:
+        x = self.drop(self.embedding(input_ids))
         for i, layer in enumerate(self.layers):
-            layer_cache = cache[i] if cache is not None else None
-            if self.gradient_checkpointing and self.training and cache is None:
-                x = torch.utils.checkpoint.checkpoint(
-                    layer, x, layer_cache, use_reentrant=False
-                )
+            if cache is not None:
+                x = layer(x, cache=cache[i])
+            elif self.gradient_checkpointing and self.training:
+                out = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=False)
+                assert isinstance(out, torch.Tensor)
+                x = out
             else:
-                x = layer(x, cache=layer_cache)
+                x = layer(x)
+        return self.norm_f(x)
 
-        x = self.norm_f(x)
-        return x
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Language Model
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 
 class PebbleLMHeadModel(nn.Module):
-    """Pebble Language Model: Backbone + LM Head for next-token prediction."""
+    """Pebble language model: backbone + (tied) LM head."""
 
     def __init__(self, config: PebbleConfig):
         super().__init__()
         self.config = config
         self.backbone = PebbleModel(config)
-
-        # Language modeling head
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
-
-        # Tie embedding weights with lm_head
         if config.tie_embeddings:
             self.lm_head.weight = self.backbone.embedding.weight
-
-        # Initialize weights
+        # Only touches nn.Linear / nn.Embedding; dt_bias, A_log, D keep their SSM init.
         self.apply(self._init_weights)
 
-        # Re-initialize dt_proj biases (apply() above zeroed them out)
-        for layer in self.backbone.layers:
-            layer.mamba._init_dt_bias()
-
     def _init_weights(self, module: nn.Module):
-        """Initialize weights with scaled normal distribution.
-
-        Output projections that feed into residual connections use
-        scaled initialization (1/√(2·n_layers)) following GPT-2/3.
-        """
         if isinstance(module, nn.Linear):
             std = self.config.initializer_range
-            # Scale residual-contributing projections (GPT-2/3 technique)
-            if hasattr(module, '_is_residual') and module._is_residual:
+            if getattr(module, "_is_residual", False):
                 std *= (2 * self.config.n_layers) ** -0.5
             nn.init.normal_(module.weight, mean=0.0, std=std)
             if module.bias is not None:
                 nn.init.zeros_(module.bias)
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, mean=0.0, std=self.config.initializer_range)
-        # Note: Conv1d uses PyTorch defaults (kaiming_uniform), which is fine.
-        # MambaBlock._init_dt_bias() is called again below to restore the
-        # carefully computed dt_proj bias that apply() would have zeroed out.
 
     def forward(
         self,
         input_ids: torch.Tensor,
-        labels: Optional[torch.Tensor] = None,
+        targets: Optional[torch.Tensor] = None,
         cache: Optional[list] = None,
     ) -> dict:
         """
         Args:
-            input_ids: (batch, seq_len)
-            labels: (batch, seq_len) — shifted targets for CE loss.
-            cache: Optional list of per-layer caches.
+            input_ids: (batch, seq_len) token ids.
+            targets:   (batch, seq_len) **already aligned** next-token ids, i.e.
+                       targets[:, t] is the token that follows input_ids[:, t].
+                       No shifting happens inside the model. Use -100 to ignore.
+            cache:     per-layer state list from `init_cache()` (generation).
 
         Returns:
-            dict with 'logits' and optionally 'loss'.
+            {"logits": (batch, seq_len, vocab)} plus "loss" if targets given.
         """
         hidden = self.backbone(input_ids, cache=cache)
-        logits = self.lm_head(hidden)  # (B, L, vocab_size)
-
-        result = {"logits": logits}
-
-        if labels is not None:
-            # Shift: predict next token
-            shift_logits = logits[:, :-1, :].contiguous()
-            shift_labels = labels[:, 1:].contiguous()
-            loss = F.cross_entropy(
-                shift_logits.view(-1, self.config.vocab_size),
-                shift_labels.view(-1),
-                ignore_index=self.config.pad_token_id,
+        logits = self.lm_head(hidden)
+        out = {"logits": logits}
+        if targets is not None:
+            out["loss"] = F.cross_entropy(
+                logits.float().view(-1, logits.size(-1)),
+                targets.reshape(-1),
+                ignore_index=-100,
             )
-            result["loss"] = loss
-
-        return result
+        return out
 
     def count_parameters(self) -> int:
-        """Return total number of trainable parameters."""
         return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
-    def init_cache(self) -> list:
-        """Initialize empty cache for autoregressive generation."""
-        cache = []
-        for _ in range(self.config.n_layers):
-            cache.append({
-                "conv_state": torch.zeros(
-                    1, self.config.d_inner, self.config.d_conv,
-                    device=next(self.parameters()).device,
-                    dtype=next(self.parameters()).dtype,
-                ),
+    def init_cache(
+        self,
+        batch_size: int = 1,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ) -> list:
+        """Fresh per-layer recurrent state for generation (O(1) in seq length)."""
+        cfg = self.config
+        ref = next(self.parameters())
+        device = device or ref.device
+        dtype = dtype or ref.dtype
+        return [
+            {
+                "conv_state": torch.zeros(batch_size, cfg.conv_dim, cfg.d_conv, device=device, dtype=dtype),
                 "ssm_state": torch.zeros(
-                    1, self.config.d_inner, self.config.d_state,
-                    device=next(self.parameters()).device,
-                    dtype=next(self.parameters()).dtype,
+                    batch_size, cfg.nheads, cfg.headdim, cfg.d_state, device=device, dtype=torch.float32
                 ),
-            })
-        return cache
+            }
+            for _ in range(cfg.n_layers)
+        ]

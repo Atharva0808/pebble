@@ -1,30 +1,38 @@
 """
-PEBBLE Utilities.
+PEBBLE Utilities: device helpers, checkpointing and diagnostics.
 
-Helper functions for logging, checkpointing, and system diagnostics.
+Checkpoints are self-describing: they embed the model config, so inference
+scripts never have to guess the architecture.
 """
 
-import os
+from __future__ import annotations
+
 import json
-import time
+import os
 from pathlib import Path
 from typing import Optional
 
 import torch
 import torch.nn as nn
 
+from .config import PebbleConfig
+
 
 def get_device() -> torch.device:
-    """Detect the best available device."""
     if torch.cuda.is_available():
         return torch.device("cuda")
-    elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
 
 
+def unwrap(model: nn.Module) -> nn.Module:
+    """Strip torch.compile / DDP wrappers."""
+    model = getattr(model, "_orig_mod", model)
+    return getattr(model, "module", model)
+
+
 def count_parameters(model: nn.Module) -> dict:
-    """Count model parameters broken down by component."""
     total = sum(p.numel() for p in model.parameters())
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     return {
@@ -35,103 +43,106 @@ def count_parameters(model: nn.Module) -> dict:
     }
 
 
+def atomic_torch_save(obj, path: str | Path):
+    """Write to a temp file then rename: never leaves a half-written checkpoint
+    (important on Google Drive, where a Colab disconnect can interrupt writes)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def save_checkpoint(
+    path: str | Path,
     model: nn.Module,
-    optimizer,
-    scheduler,
-    epoch: int,
-    step: int,
-    loss: float,
-    save_dir: str,
-    config: Optional[object] = None,
-):
-    """Save a training checkpoint.
-
-    Saves model weights, optimizer state, scheduler state,
-    and training metadata for resumption.
-    """
-    save_dir = Path(save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
-
-    checkpoint = {
-        "epoch": epoch,
-        "step": step,
-        "loss": loss,
-        "model_state_dict": model.state_dict(),
-        "optimizer_state_dict": optimizer.state_dict(),
-    }
-
-    if scheduler is not None:
-        checkpoint["scheduler_state_dict"] = scheduler.state_dict()
-
-    ckpt_path = save_dir / f"checkpoint_step_{step}.pt"
-    torch.save(checkpoint, ckpt_path)
-
-    # Save a "latest" symlink/copy
-    latest_path = save_dir / "checkpoint_latest.pt"
-    torch.save(checkpoint, latest_path)
-
-    # Save config alongside
-    if config is not None:
-        config_path = save_dir / "config.json"
-        import dataclasses
-        with open(config_path, "w") as f:
-            json.dump(dataclasses.asdict(config), f, indent=2)
-
-    print(f"[Pebble] Checkpoint saved: {ckpt_path} (step={step}, loss={loss:.4f})")
-
-
-def load_checkpoint(
-    checkpoint_path: str,
-    model: nn.Module,
+    config: PebbleConfig,
     optimizer=None,
     scheduler=None,
-    device: Optional[torch.device] = None,
-) -> dict:
-    """Load a training checkpoint.
-
-    Returns:
-        dict with 'epoch', 'step', and 'loss'.
-    """
-    if device is None:
-        device = get_device()
-
-    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-
-    model.load_state_dict(checkpoint["model_state_dict"])
-
-    if optimizer is not None and "optimizer_state_dict" in checkpoint:
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-
-    if scheduler is not None and "scheduler_state_dict" in checkpoint:
-        scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
-
-    print(
-        f"[Pebble] Checkpoint loaded: step={checkpoint['step']}, "
-        f"loss={checkpoint['loss']:.4f}"
-    )
-
-    return {
-        "epoch": checkpoint["epoch"],
-        "step": checkpoint["step"],
-        "loss": checkpoint["loss"],
+    step: int = 0,
+    best_val_loss: float = float("inf"),
+    extra: Optional[dict] = None,
+):
+    """Save a full, resumable training checkpoint (atomically)."""
+    ckpt = {
+        "format": "pebble-v2",
+        "step": step,
+        "best_val_loss": best_val_loss,
+        "config": config.to_dict(),
+        "model_state_dict": unwrap(model).state_dict(),
     }
+    if optimizer is not None:
+        ckpt["optimizer_state_dict"] = optimizer.state_dict()
+    if scheduler is not None:
+        ckpt["scheduler_state_dict"] = scheduler.state_dict()
+    if extra:
+        ckpt.update(extra)
+    atomic_torch_save(ckpt, path)
+    # Human-readable config next to the weights
+    with open(Path(path).parent / "config.json", "w") as f:
+        json.dump(config.to_dict(), f, indent=2)
+
+
+def _clean_state_dict(sd: dict) -> dict:
+    """Remove torch.compile (`_orig_mod.`) and DDP (`module.`) key prefixes."""
+    out = {}
+    for k, v in sd.items():
+        k = k.replace("_orig_mod.", "")
+        if k.startswith("module."):
+            k = k[len("module."):]
+        out[k] = v
+    return out
+
+
+def load_checkpoint(path: str | Path, map_location="cpu") -> dict:
+    return torch.load(path, map_location=map_location, weights_only=False)
+
+
+def config_from_checkpoint(ckpt: dict, ckpt_path: str | Path) -> PebbleConfig:
+    if "config" in ckpt:
+        return PebbleConfig.from_dict(ckpt["config"])
+    cfg_file = Path(ckpt_path).parent / "config.json"
+    if cfg_file.exists():
+        return PebbleConfig.from_dict(json.loads(cfg_file.read_text()))
+    print("[Pebble] Warning: no config in checkpoint; using defaults.")
+    return PebbleConfig()
+
+
+def load_model_for_inference(
+    checkpoint_path: str | Path,
+    device: Optional[torch.device] = None,
+):
+    """Build a model from a self-describing checkpoint. Returns (model, config, ckpt)."""
+    from .model import PebbleLMHeadModel
+
+    device = device or get_device()
+    ckpt = load_checkpoint(checkpoint_path, map_location="cpu")
+    config = config_from_checkpoint(ckpt, checkpoint_path)
+    sd = ckpt.get("model_state_dict") or ckpt.get("model") or ckpt
+    model = PebbleLMHeadModel(config)
+    try:
+        model.load_state_dict(_clean_state_dict(sd))
+    except RuntimeError as e:
+        raise RuntimeError(
+            f"Could not load {checkpoint_path}. Checkpoints from the old 120M "
+            f"Mamba-1 architecture are not compatible with the Mamba-2 model; "
+            f"retrain with train.py.\n{e}"
+        ) from None
+    model.to(device).eval()
+    return model, config, ckpt
 
 
 def format_time(seconds: float) -> str:
-    """Format seconds into a human-readable string."""
     if seconds < 60:
         return f"{seconds:.1f}s"
-    elif seconds < 3600:
+    if seconds < 3600:
         return f"{seconds / 60:.1f}m"
-    else:
-        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 3600:.2f}h"
 
 
 def print_system_info():
-    """Print system and hardware diagnostics."""
     print("=" * 60)
-    print("  PEBBLE — System Diagnostics")
+    print("  PEBBLE - System Diagnostics")
     print("=" * 60)
     print(f"  PyTorch:  {torch.__version__}")
     print(f"  CUDA:     {torch.cuda.is_available()}")
@@ -139,5 +150,6 @@ def print_system_info():
         print(f"  GPU:      {torch.cuda.get_device_name(0)}")
         mem = torch.cuda.get_device_properties(0).total_memory / 1e9
         print(f"  VRAM:     {mem:.1f} GB")
+        print(f"  bf16:     {torch.cuda.is_bf16_supported()}")
     print(f"  Device:   {get_device()}")
     print("=" * 60)

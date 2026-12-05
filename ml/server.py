@@ -1,61 +1,61 @@
 """
 PEBBLE Real PyTorch Inference Server.
 
-Loads checkpoint_step_1500.pt directly and serves a live HTTP API
-for real model generation using actual trained PyTorch weights.
+Loads a trained Pebble Mamba-2 checkpoint and serves a live HTTP API
+for text generation.
 
 Usage:
-    python ml/server.py --checkpoint ml/checkpoint_step_1500.pt --port 8000
+    python ml/server.py --checkpoint ml/checkpoints/best.pt --port 8000
 """
 
 import argparse
-import sys
-from pathlib import Path
-from http.server import HTTPServer, BaseHTTPRequestHandler
 import json
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Optional
 
 import torch
 
-# Add ml directory to sys.path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from pebble.config import PebbleConfig
 from pebble.model import PebbleLMHeadModel
 from pebble.tokenizer import PebbleTokenizer
+from pebble.utils import get_device, load_model_for_inference
 from generate import generate
 
-# Global model state
-MODEL = None
-TOKENIZER = None
-DEVICE = torch.device("cpu")
+MODEL: Optional[PebbleLMHeadModel] = None
+TOKENIZER: Optional[PebbleTokenizer] = None
+DEVICE = get_device()
+MODEL_LABEL = "Pebble Mamba-2"
+CHECKPOINT_NAME = ""
 
 
-def load_model(checkpoint_path: str, tokenizer_path: str):
-    global MODEL, TOKENIZER
-    print(f"[Pebble Server] Loading PyTorch model weights from {checkpoint_path}...")
-    
-    config = PebbleConfig()
-    MODEL = PebbleLMHeadModel(config).to(DEVICE)
-    
-    if Path(checkpoint_path).exists():
-        checkpoint = torch.load(checkpoint_path, map_location=DEVICE, weights_only=False)
-        if "model_state_dict" in checkpoint:
-            MODEL.load_state_dict(checkpoint["model_state_dict"])
-        elif "model" in checkpoint:
-            MODEL.load_state_dict(checkpoint["model"])
-        else:
-            MODEL.load_state_dict(checkpoint)
-        print(f"[Pebble Server] PyTorch checkpoint loaded successfully ({MODEL.count_parameters()/1e6:.1f}M params)!")
+def load_model(checkpoint_path: str, tokenizer_path: str | None = None):
+    global MODEL, TOKENIZER, MODEL_LABEL, CHECKPOINT_NAME
+    ckpt_file = Path(checkpoint_path)
+    CHECKPOINT_NAME = ckpt_file.name
+
+    if ckpt_file.exists():
+        print(f"[Pebble Server] Loading checkpoint from {checkpoint_path} on {DEVICE}...")
+        MODEL, config, ckpt = load_model_for_inference(checkpoint_path, device=DEVICE)
+        params_m = MODEL.count_parameters() / 1e6
+        step = ckpt.get("step", "?")
+        MODEL_LABEL = f"Pebble {params_m:.1f}M Mamba-2 (step {step})"
+        print(f"[Pebble Server] Loaded {MODEL_LABEL}")
     else:
-        print(f"[Pebble Server] Warning: Checkpoint file {checkpoint_path} not found. Using initialized weights.")
-        
-    MODEL.eval()
+        print(f"[Pebble Server] Warning: {checkpoint_path} not found. Using randomly initialized weights.")
+        config = PebbleConfig()
+        MODEL = PebbleLMHeadModel(config).to(DEVICE).eval()
+        MODEL_LABEL = f"Pebble {MODEL.count_parameters() / 1e6:.1f}M Mamba-2 (untrained)"
 
-    if Path(tokenizer_path).exists():
-        TOKENIZER = PebbleTokenizer(tokenizer_path)
-        print(f"[Pebble Server] Tokenizer loaded successfully (vocab_size={TOKENIZER.vocab_size})!")
+    tok_file = Path(tokenizer_path) if tokenizer_path else (ckpt_file.parent / "tokenizer.json")
+    if tok_file.exists():
+        TOKENIZER = PebbleTokenizer(str(tok_file))
+        print(f"[Pebble Server] Tokenizer loaded from {tok_file} (vocab_size={TOKENIZER.vocab_size})")
     else:
-        print(f"[Pebble Server] Warning: Tokenizer file {tokenizer_path} not found.")
+        print(f"[Pebble Server] Warning: Tokenizer not found at {tok_file}.")
 
 
 class PebbleHandler(BaseHTTPRequestHandler):
@@ -67,16 +67,16 @@ class PebbleHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        if self.path == "/health" or self.path == "/":
+        if self.path in ("/health", "/"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             response = {
                 "status": "healthy",
-                "model": "Pebble 120M Mamba-2",
-                "checkpoint": "checkpoint_step_1500.pt",
-                "device": str(DEVICE)
+                "model": MODEL_LABEL,
+                "checkpoint": CHECKPOINT_NAME,
+                "device": str(DEVICE),
             }
             self.wfile.write(json.dumps(response).encode("utf-8"))
         else:
@@ -87,12 +87,12 @@ class PebbleHandler(BaseHTTPRequestHandler):
         if self.path == "/api/generate":
             content_length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_length)
-            
+
             try:
                 data = json.loads(body.decode("utf-8"))
                 prompt = data.get("prompt", "")
-                max_tokens = data.get("max_tokens", 40)
-                temperature = data.get("temperature", 0.8)
+                max_tokens = int(data.get("max_tokens", 100))
+                temperature = float(data.get("temperature", 0.8))
 
                 if not prompt:
                     self.send_response(400)
@@ -100,27 +100,30 @@ class PebbleHandler(BaseHTTPRequestHandler):
                     self.wfile.write(b'{"error": "Prompt required"}')
                     return
 
-                print(f"[Pebble Server] Generating PyTorch output for prompt: '{prompt}'...")
-                
-                # Execute real PyTorch model.generate()
+                if MODEL is None or TOKENIZER is None:
+                    self.send_response(503)
+                    self.end_headers()
+                    self.wfile.write(b'{"error": "Model or tokenizer not loaded"}')
+                    return
+
+                print(f"[Pebble Server] Generating for prompt: {prompt!r}")
                 output_text = generate(
                     model=MODEL,
                     tokenizer=TOKENIZER,
                     prompt=prompt,
                     max_new_tokens=max_tokens,
                     temperature=temperature,
-                    device=DEVICE
+                    device=DEVICE,
                 )
 
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
-                
                 response = {
                     "prompt": prompt,
                     "output": output_text,
-                    "model": "Pebble 120M (checkpoint_step_1500.pt)"
+                    "model": MODEL_LABEL,
                 }
                 self.wfile.write(json.dumps(response).encode("utf-8"))
 
@@ -137,9 +140,8 @@ class PebbleHandler(BaseHTTPRequestHandler):
 
 
 def run_server(port: int = 8000):
-    server_address = ("", port)
-    httpd = HTTPServer(server_address, PebbleHandler)
-    print(f"[Pebble Server] Server listening on http://localhost:{port}...")
+    httpd = HTTPServer(("", port), PebbleHandler)
+    print(f"[Pebble Server] Listening on http://localhost:{port}...")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -149,8 +151,9 @@ def run_server(port: int = 8000):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Pebble PyTorch Inference Server.")
-    parser.add_argument("--checkpoint", type=str, default="ml/checkpoint_step_1500.pt")
-    parser.add_argument("--tokenizer", type=str, default="ml/tokenizer.json")
+    parser.add_argument("--checkpoint", type=str, default="ml/checkpoints/best.pt")
+    parser.add_argument("--tokenizer", type=str, default=None,
+                        help="Defaults to tokenizer.json next to the checkpoint.")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
 
