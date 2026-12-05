@@ -94,7 +94,7 @@ def _clean_state_dict(sd: dict) -> dict:
     return out
 
 
-def load_checkpoint(path: str | Path, map_location="cpu") -> dict:
+def load_checkpoint(path: str | Path, map_location: str | torch.device = "cpu") -> dict:
     return torch.load(path, map_location=map_location, weights_only=False)
 
 

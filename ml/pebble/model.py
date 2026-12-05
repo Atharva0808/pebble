@@ -273,7 +273,9 @@ class Mamba2Block(nn.Module):
         conv_state = torch.roll(cache["conv_state"], shifts=-1, dims=-1)
         conv_state[:, :, -1] = xBC.to(conv_state.dtype)
         cache["conv_state"] = conv_state
-        xBC = (conv_state.to(xBC.dtype) * self.conv1d.weight.squeeze(1)).sum(-1) + self.conv1d.bias
+        xBC = (conv_state.to(xBC.dtype) * self.conv1d.weight.squeeze(1)).sum(-1)
+        if self.conv1d.bias is not None:
+            xBC = xBC + self.conv1d.bias
         xBC = F.silu(xBC)
         x, Bm, Cm = self._split_xbc(xBC)
 

@@ -39,16 +39,19 @@ def load_model(checkpoint_path: str, tokenizer_path: str | None = None):
 
     if ckpt_file.exists():
         print(f"[Pebble Server] Loading checkpoint from {checkpoint_path} on {DEVICE}...")
-        MODEL, config, ckpt = load_model_for_inference(checkpoint_path, device=DEVICE)
-        params_m = MODEL.count_parameters() / 1e6
+        loaded_model, config, ckpt = load_model_for_inference(checkpoint_path, device=DEVICE)
+        MODEL = loaded_model
+        params_m = loaded_model.count_parameters() / 1e6
         step = ckpt.get("step", "?")
         MODEL_LABEL = f"Pebble {params_m:.1f}M Mamba-2 (step {step})"
         print(f"[Pebble Server] Loaded {MODEL_LABEL}")
     else:
         print(f"[Pebble Server] Warning: {checkpoint_path} not found. Using randomly initialized weights.")
         config = PebbleConfig()
-        MODEL = PebbleLMHeadModel(config).to(DEVICE).eval()
-        MODEL_LABEL = f"Pebble {MODEL.count_parameters() / 1e6:.1f}M Mamba-2 (untrained)"
+        fresh_model = PebbleLMHeadModel(config).to(DEVICE)
+        fresh_model.eval()
+        MODEL = fresh_model
+        MODEL_LABEL = f"Pebble {fresh_model.count_parameters() / 1e6:.1f}M Mamba-2 (untrained)"
 
     tok_file = Path(tokenizer_path) if tokenizer_path else (ckpt_file.parent / "tokenizer.json")
     if tok_file.exists():

@@ -23,8 +23,8 @@ PAD_ID, BOS_ID, EOS_ID, UNK_ID = 0, 1, 2, 3
 
 def _new_bpe_tokenizer() -> Tokenizer:
     tok = Tokenizer(models.BPE(unk_token="<unk>"))
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tok.decoder = decoders.ByteLevel()
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)  # type: ignore[assignment]
+    tok.decoder = decoders.ByteLevel()  # type: ignore[assignment]
     # No post-processor: BOS/EOS are added explicitly by callers so a prompt
     # can never accidentally end with <eos>.
     return tok
@@ -41,7 +41,7 @@ def _trainer(vocab_size: int, min_frequency: int) -> trainers.BpeTrainer:
 
 
 def train_tokenizer_from_iterator(
-    texts: Iterable[str],
+    texts: Iterable[str | list[str]],
     vocab_size: int = 8192,
     save_path: str = "tokenizer.json",
     min_frequency: int = 2,

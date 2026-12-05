@@ -239,7 +239,7 @@ def make_autocast(device: torch.device, precision: str):
     """Return (autocast_context_factory, resolved_precision_label)."""
     if precision == "bf16" and device.type == "cuda":
         if torch.cuda.is_bf16_supported():
-            return (lambda: torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)), "bfloat16"
+            return (lambda: torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)), "bfloat16"  # type: ignore[attr-defined]
         print("[Pebble] Warning: GPU does not support bfloat16 (e.g. T4). "
               "Falling back to float32 (never fp16) to avoid overflow.")
     elif precision == "bf16" and device.type != "cuda":
