@@ -74,6 +74,7 @@ from generate import sample
 PRESETS = {
     "a100": dict(batch_size=64, grad_accum=1, seq_len=512, max_steps=20_000, lr=5e-4),
     "l4": dict(batch_size=32, grad_accum=2, seq_len=512, max_steps=20_000, lr=5e-4),
+    "t4": dict(batch_size=16, grad_accum=4, seq_len=512, max_steps=20_000, lr=5e-4),
     "cpu": dict(batch_size=4, grad_accum=1, seq_len=128, max_steps=100, lr=5e-4),
 }
 
@@ -289,17 +290,21 @@ def capture_rng_state() -> dict:
 def restore_rng_state(state: Optional[dict]):
     if not state:
         return
-    if "python" in state:
-        random.setstate(state["python"])
-    if "numpy" in state:
-        np.random.set_state(state["numpy"])
-    if "torch" in state:
-        torch.set_rng_state(state["torch"])
-    if "cuda" in state and torch.cuda.is_available():
-        try:
-            torch.cuda.set_rng_state_all(state["cuda"])
-        except Exception:
-            pass
+    try:
+        if "python" in state:
+            random.setstate(state["python"])
+        if "numpy" in state:
+            np.random.set_state(state["numpy"])
+        if "torch" in state and isinstance(state["torch"], torch.Tensor):
+            torch.set_rng_state(state["torch"].detach().to(device="cpu", dtype=torch.uint8))
+        if "cuda" in state and torch.cuda.is_available():
+            cuda_states = [
+                s.detach().to(device="cpu", dtype=torch.uint8) for s in state["cuda"]
+            ]
+            if len(cuda_states) == torch.cuda.device_count():
+                torch.cuda.set_rng_state_all(cuda_states)
+    except Exception as e:
+        print(f"[Pebble] Warning: could not restore RNG state ({e}); continuing.")
 
 
 def rotate_step_checkpoints(out_dir: Path, keep_last_n: int):
@@ -454,7 +459,7 @@ def train(args: argparse.Namespace, inject_nan_at_step: Optional[int] = None) ->
         if not resume_path.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume_path}")
         print(f"[Pebble] Resuming from {resume_path} ...")
-        ckpt = load_checkpoint(resume_path, map_location=device)
+        ckpt = load_checkpoint(resume_path, map_location="cpu")
         unwrap(model).load_state_dict(ckpt["model_state_dict"])
         if "optimizer_state_dict" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer_state_dict"])
@@ -585,7 +590,7 @@ def train(args: argparse.Namespace, inject_nan_at_step: Optional[int] = None) ->
                         rollbacks += 1
                         bad_streak = 0
                         print(f"  [RECOVERY #{rollbacks}] Reloading {last_ckpt} and halving LR ...")
-                        ckpt = load_checkpoint(last_ckpt, map_location=device)
+                        ckpt = load_checkpoint(last_ckpt, map_location="cpu")
                         unwrap(model).load_state_dict(ckpt["model_state_dict"])
                         optimizer.load_state_dict(ckpt["optimizer_state_dict"])
                         scheduler.load_state_dict(ckpt["scheduler_state_dict"])
