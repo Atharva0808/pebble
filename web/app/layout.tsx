@@ -4,10 +4,10 @@ import "./globals.css";
 import Oneko from "./components/Oneko";
 
 export const metadata: Metadata = {
-  title: "Pebble — 24M Mamba-2 Language Model",
+  title: "Pebble",
   description:
-    "Pebble is a 24M-parameter Mamba-2 language model built from scratch in PyTorch and trained on TinyStories. Open source.",
-  keywords: ["Pebble", "Mamba-2", "State Space Model", "Small Language Model", "TinyStories", "PyTorch"],
+    "A 24M-parameter Mamba-2 language model built from scratch in PyTorch and trained on TinyStories.",
+  keywords: ["Pebble", "Mamba-2", "State Space Model", "SLM", "TinyStories", "PyTorch"],
   authors: [{ name: "Atharva" }],
 };
 
@@ -18,7 +18,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossOrigin="anonymous" />
         <link
-          href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+          href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Inter:wght@400;450;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap"
           rel="stylesheet"
         />
       </head>

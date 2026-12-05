@@ -17,9 +17,9 @@ export const MODEL = {
 
 export const TRAINING = {
   status: "In progress" as "In progress" | "Complete",
-  step: 1000,
+  step: 2460,
   totalSteps: 20000,
-  bestValLoss: 2.16,
+  bestValLoss: 1.75,
   dataset: "TinyStories",
   datasetDetail: "2.1M stories · 469M tokens",
   hardware: "1× NVIDIA L4 (Google Colab)",
