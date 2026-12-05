@@ -375,6 +375,22 @@ def train(args: argparse.Namespace, inject_nan_at_step: Optional[int] = None) ->
     print_system_info()
     device = get_device()
 
+    # Auto-fit batch size if Colab falls back from L4/A100 to a <20GB GPU (e.g. 15GB T4)
+    if device.type == "cuda":
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+        if vram_gb < 20.0 and args.batch_size * args.seq_len > 8192:
+            total_micro = args.batch_size * args.grad_accum
+            new_bs = max(1, 8192 // args.seq_len)
+            if total_micro % new_bs == 0:
+                new_accum = total_micro // new_bs
+                print(
+                    f"[Pebble] GPU VRAM is {vram_gb:.1f} GB (<20 GB): auto-adjusting "
+                    f"batch_size {args.batch_size}->{new_bs}, grad_accum {args.grad_accum}->{new_accum} "
+                    f"(keeps exact {new_bs * new_accum * args.seq_len:,} tok/step)."
+                )
+                args.batch_size = new_bs
+                args.grad_accum = new_accum
+
     # Deterministic seed + TF32 for fast fp32 matmuls (e.g. SSD scan) on Ampere+
     random.seed(args.seed)
     np.random.seed(args.seed)
