@@ -17,9 +17,9 @@ export const MODEL = {
 
 export const TRAINING = {
   status: "In progress" as "In progress" | "Complete",
-  step: 3060,
+  step: 3580,
   totalSteps: 20000,
-  bestValLoss: 1.66,
+  bestValLoss: 1.64,
   dataset: "TinyStories",
   datasetDetail: "2.1M stories · 469M tokens",
   hardware: "1× NVIDIA L4 (Google Colab)",
@@ -29,10 +29,10 @@ export const TRAINING = {
 
 /** A real, unedited sample printed by train.py during training. */
 export const SAMPLE = {
-  step: 1000,
+  step: 3500,
   prompt: "Once upon a time, a little dog",
   completion:
-    " named Max was very hungry. He lived in a big house with his family. One day, Max saw a big hole in the ground. He wanted to find something nice to eat.",
+    " named Spot was very tired. He lived in a big house with his family. One day, he saw a big door that was locked. Spot wanted to see what was inside, so he went and opened the door. The monster said, \"I'm sorry little dog, I will never hurt you!\" Spot was scared, but he decided to trust the monster. They became good friends and played together every day.",
 };
 
 export const STORY_STARTERS = [

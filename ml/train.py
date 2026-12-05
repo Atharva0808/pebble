@@ -138,7 +138,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                    help="Interval for detailed per-layer grad & weight norm report.")
     p.add_argument("--eval_interval", type=int, default=500)
     p.add_argument("--eval_batches", type=int, default=40)
-    p.add_argument("--save_interval", type=int, default=1000)
+    p.add_argument("--save_interval", type=int, default=500)
     p.add_argument("--keep_last_n", type=int, default=3,
                    help="How many step_XXXXXX.pt snapshots to retain (0 = only last.pt/best.pt).")
     p.add_argument("--sample_interval", type=int, default=500,
@@ -465,9 +465,21 @@ def train(args: argparse.Namespace, inject_nan_at_step: Optional[int] = None) ->
     best_val_loss = float("inf")
     resume_path: Optional[Path] = None
     if args.resume == "auto":
-        cand = out_dir / "last.pt"
-        if cand.exists():
-            resume_path = cand
+        cands = [p for p in (out_dir / "last.pt", out_dir / "best.pt") if p.exists()]
+        if cands:
+            # Pick whichever checkpoint has the highest step so progress is never lost
+            best_cand = cands[0]
+            best_step = -1
+            for c in cands:
+                try:
+                    ck = load_checkpoint(c, map_location="cpu")
+                    s = int(ck.get("step", -1))
+                    if s > best_step:
+                        best_step = s
+                        best_cand = c
+                except Exception:
+                    pass
+            resume_path = best_cand
     elif args.resume:
         resume_path = Path(args.resume)
 
