@@ -44,7 +44,7 @@ export default function PlaygroundPage() {
   const [tokPerSec, setTokPerSec] = useState(0);
   const [length, setLength] = useState(1);
   const [temp, setTemp] = useState(1);
-  const abortRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const generate = useCallback(
     async (text?: string) => {
@@ -52,7 +52,10 @@ export default function PlaygroundPage() {
       if (!input || state === "generating") return;
 
       if (text !== undefined) setPrompt(text);
-      abortRef.current = false;
+      abortControllerRef.current?.abort();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       setShownPrompt(input);
       setCompletion("");
       setError("");
@@ -71,35 +74,48 @@ export default function PlaygroundPage() {
             prompt: input,
             max_tokens: LENGTHS[length].tokens,
             temperature: TEMPS[temp].value,
+            stream: true,
           }),
+          signal: controller.signal,
         });
-        const data = await res.json();
-        if (!res.ok) {
+
+        if (!res.ok || !res.body) {
+          const data = await res.json().catch(() => ({}));
           throw new Error(data.error || "Generation failed.");
         }
 
-        const full: string = data.output ?? "";
-        const rest = full.startsWith(input) ? full.slice(input.length) : ` ${full}`;
-
-        const pieces = rest.split(/(\s+)/);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
         let acc = "";
-        let words = 0;
 
-        for (const piece of pieces) {
-          if (abortRef.current) break;
-          acc += piece;
-          setCompletion(acc);
-          if (piece.trim()) {
-            words += 1;
-            const estTokens = Math.round(words * 1.3);
-            const elapsedSec = Math.max((performance.now() - t0) / 1000, 0.05);
-            setTokenCount(estTokens);
-            setTokPerSec(Math.round(estTokens / elapsedSec));
-            await new Promise((r) => setTimeout(r, 26));
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          let nl = buffer.indexOf("\n");
+          while (nl !== -1) {
+            const line = buffer.slice(0, nl).trim();
+            buffer = buffer.slice(nl + 1);
+            if (line) {
+              const evt = JSON.parse(line) as { t: string; n: number };
+              acc += evt.t;
+              setCompletion(acc);
+              setTokenCount(evt.n);
+              const elapsedSec = Math.max((performance.now() - t0) / 1000, 0.05);
+              setTokPerSec(Math.round(evt.n / elapsedSec));
+            }
+            nl = buffer.indexOf("\n");
           }
         }
+
         setState("done");
       } catch (e) {
+        if (e instanceof DOMException && e.name === "AbortError") {
+          setState("done");
+          return;
+        }
         setError(e instanceof Error ? e.message : "Something went wrong.");
         setState("error");
       }
@@ -108,12 +124,12 @@ export default function PlaygroundPage() {
   );
 
   const stop = () => {
-    abortRef.current = true;
+    abortControllerRef.current?.abort();
     setState("done");
   };
 
   const clear = () => {
-    abortRef.current = true;
+    abortControllerRef.current?.abort();
     setPrompt("");
     setShownPrompt("");
     setCompletion("");
@@ -142,11 +158,11 @@ export default function PlaygroundPage() {
             custom={0}
             variants={reveal}
           >
-            <span className="mono-label">Interactive Studio · 24M Mamba-2</span>
+            <span className="mono-label">Interactive Studio · 24M Mamba-2 · Step 20,000</span>
             <h1 className="play-title">Write a story.</h1>
             <p className="play-sub">
-              Pick a starter below or write your own opening line to stream tokens from Pebble in
-              linear time.
+              Pick a starter below or write your own opening line to stream live tokens directly
+              from Pebble&apos;s trained Mamba-2 weights.
             </p>
           </motion.div>
 
@@ -254,7 +270,7 @@ export default function PlaygroundPage() {
             {/* Dark Ink Reading Stage */}
             <div className="studio-stage" aria-live="polite">
               <div className="studio-stage-head">
-                <span>Output</span>
+                <span>Output · Pebble 24M</span>
                 {tokenCount > 0 ? (
                   <span>
                     {tokenCount} tokens · {tokPerSec} tok/s
@@ -281,7 +297,7 @@ export default function PlaygroundPage() {
                   {state === "done" && (
                     <div className="studio-stage-foot">
                       <span>
-                        temp {TEMPS[temp].label} · max {LENGTHS[length].tokens} tok
+                        step 20,000 · temp {TEMPS[temp].label} · {tokenCount} tok
                       </span>
                       <div className="stage-actions">
                         <button className="stage-btn" onClick={copy}>

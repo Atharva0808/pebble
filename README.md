@@ -14,8 +14,9 @@ Pebble bypasses the quadratic constraints of Transformers — delivering **paral
 | **Inference** | Parallel prefill + O(1) recurrent `step()` — no KV-cache |
 | **Training Precision** | `bfloat16` autocast (no GradScaler) with `fp32` SSD scan & RMSNorm |
 | **Optimization** | Fused `AdamW(lr=5e-4, betas=(0.9, 0.95), wd=0.1)` + 5% linear warmup + cosine decay + `clip_grad_norm_(1.0)` |
-| **Dataset** | `roneneldan/TinyStories` packed into flat `uint16` memory-mapped token streams |
-| **Target Hardware** | Google Colab L4 / A100 GPU (notebook included) |
+| **Dataset** | `roneneldan/TinyStories` packed into flat `uint16` memory-mapped token streams (468.9M tokens) |
+| **Trained Checkpoint** | **20,000 steps** (~655M tokens) · **`val_loss = 1.3537`** (`perplexity = 3.87`) |
+| **Live Web Inference** | Pure-TypeScript Mamba-2 recurrent engine (`23.35 MB` per-row Int8 weights embedded in Next.js) |
 
 ## Architecture
 
@@ -55,7 +56,8 @@ Input → RMSNorm → In-Proj → split(z, xBC, dt)
 | `generate.py` | Cached autoregressive text generation CLI & `sample()` helper |
 | `benchmark.py` | Evaluation suite (WikiText-103 perplexity, LAMBADA, HellaSwag) |
 | `export_onnx.py` | PyTorch → ONNX conversion |
-| `server.py` | Lightweight HTTP inference server |
+| `export_web.py` | Exports `best.pt` into a `23.35 MB` per-row Int8 package (`web/model/pebble-24m.q8`) for 24/7 Next.js inference |
+| `server.py` | Optional local PyTorch HTTP inference server |
 | `test_model.py` | CPU verification suite (fwd/bwd, parallel-vs-step equivalence, alignment, tiny overfit) |
 | `notebooks/pebble_colab.ipynb` | Ready-to-run Google Colab L4 / A100 training notebook |
 
