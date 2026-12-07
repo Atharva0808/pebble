@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import Nav from "../components/Nav";
 import Footer from "../components/Footer";
@@ -9,16 +9,86 @@ import { STORY_STARTERS } from "../lib/pebble";
 type GenState = "idle" | "generating" | "done" | "error";
 
 const LENGTHS = [
-  { label: "Short", tokens: 60 },
-  { label: "Medium", tokens: 120 },
+  { label: "Short", tokens: 70 },
+  { label: "Medium", tokens: 130 },
   { label: "Long", tokens: 220 },
 ];
 
-const TEMPS = [
-  { label: "0.5", value: 0.5 },
-  { label: "0.8", value: 0.8 },
-  { label: "1.0", value: 1.0 },
+const STYLES = [
+  { label: "Focused", temp: 0.5 },
+  { label: "Balanced", temp: 0.8 },
+  { label: "Creative", temp: 1.0 },
 ];
+
+const PLACE_WORDS = new Set([
+  "park",
+  "forest",
+  "beach",
+  "garden",
+  "castle",
+  "woods",
+  "lake",
+  "school",
+  "house",
+  "village",
+  "zoo",
+  "farm",
+  "town",
+  "river",
+  "mountain",
+  "cave",
+  "kitchen",
+  "room",
+]);
+
+const CHAT_GREETINGS = /^(hi|hello|hey|yo|sup|namaste|hola|good\s+(morning|evening|afternoon))\b/i;
+const CHAT_QUESTIONS = /^(who|what|why|how|when|where|can\s+you|are\s+you|do\s+you)\b/i;
+const STORY_REQUEST = /^(?:please\s+)?(?:write|tell|make|give)(?:\s+me)?\s+(?:a\s+)?(?:short\s+)?story\s+(?:about|on|of)\s+(.+)$/i;
+
+function getSmartSuggestion(raw: string): { reason: string; suggestion: string } | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+
+  // "write a story about a brave dog" -> turn directly into a story opening
+  const reqMatch = clean.match(STORY_REQUEST);
+  if (reqMatch && reqMatch[1]) {
+    const topic = reqMatch[1].replace(/[.!?]+$/, "").trim();
+    if (topic) {
+      const hasArticle = /^(a|an|the|two|three)\b/i.test(topic);
+      return {
+        reason: "Write the first line instead of an instruction:",
+        suggestion: hasArticle
+          ? `Once upon a time, there was ${topic}`
+          : `Once upon a time, there was a ${topic}`,
+      };
+    }
+  }
+
+  // Greetings or Q&A questions
+  if (CHAT_GREETINGS.test(clean) || CHAT_QUESTIONS.test(clean) || clean.endsWith("?")) {
+    return {
+      reason: "Pebble isn't a Q&A chatbot — try a story opening:",
+      suggestion: "Once upon a time, a curious little fox walked into the",
+    };
+  }
+
+  // Bare single word (e.g. "park", "dragon", "cat")
+  const words = clean.split(/\s+/);
+  if (words.length === 1) {
+    const w = words[0].replace(/[^a-zA-Z'-]/g, "").toLowerCase();
+    if (w.length >= 2) {
+      const suggestion = PLACE_WORDS.has(w)
+        ? `One sunny day at the ${w},`
+        : `Once upon a time, a little ${w}`;
+      return {
+        reason: "Single words work best inside an opening phrase:",
+        suggestion,
+      };
+    }
+  }
+
+  return null;
+}
 
 const reveal = {
   hidden: { opacity: 0, y: 16 },
@@ -34,7 +104,8 @@ const reveal = {
 };
 
 export default function PlaygroundPage() {
-  const [prompt, setPrompt] = useState("");
+  const [starterPage, setStarterPage] = useState(0);
+  const [prompt, setPrompt] = useState(STORY_STARTERS[0]);
   const [shownPrompt, setShownPrompt] = useState("");
   const [completion, setCompletion] = useState("");
   const [state, setState] = useState<GenState>("idle");
@@ -43,37 +114,50 @@ export default function PlaygroundPage() {
   const [tokenCount, setTokenCount] = useState(0);
   const [tokPerSec, setTokPerSec] = useState(0);
   const [length, setLength] = useState(1);
-  const [temp, setTemp] = useState(1);
+  const [styleIdx, setStyleIdx] = useState(1);
   const abortControllerRef = useRef<AbortController | null>(null);
 
-  const generate = useCallback(
-    async (text?: string) => {
-      const input = (text ?? prompt).trim();
-      if (!input || state === "generating") return;
+  const visibleStarters = useMemo(() => {
+    const start = (starterPage * 4) % STORY_STARTERS.length;
+    const items: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      items.push(STORY_STARTERS[(start + i) % STORY_STARTERS.length]);
+    }
+    return items;
+  }, [starterPage]);
 
-      if (text !== undefined) setPrompt(text);
+  const helper = useMemo(() => getSmartSuggestion(prompt), [prompt]);
+
+  const runStream = useCallback(
+    async (opts: { fullInput: string; displayPrompt: string; initialCompletion: string; priorTokens: number }) => {
+      if (state === "generating") return;
+
       abortControllerRef.current?.abort();
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
-      setShownPrompt(input);
-      setCompletion("");
+      setShownPrompt(opts.displayPrompt);
+      setCompletion(opts.initialCompletion);
       setError("");
       setCopied(false);
-      setTokenCount(0);
+      setTokenCount(opts.priorTokens);
       setTokPerSec(0);
       setState("generating");
 
       const t0 = performance.now();
 
       try {
+        // Keep last ~2000 chars so context fits comfortably within Mamba-2's training window
+        const modelInput =
+          opts.fullInput.length > 2000 ? opts.fullInput.slice(opts.fullInput.length - 2000) : opts.fullInput;
+
         const res = await fetch("/api/generate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            prompt: input,
+            prompt: modelInput,
             max_tokens: LENGTHS[length].tokens,
-            temperature: TEMPS[temp].value,
+            temperature: STYLES[styleIdx].temp,
             stream: true,
           }),
           signal: controller.signal,
@@ -87,7 +171,7 @@ export default function PlaygroundPage() {
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
-        let acc = "";
+        let acc = opts.initialCompletion;
 
         while (true) {
           const { value, done } = await reader.read();
@@ -102,7 +186,7 @@ export default function PlaygroundPage() {
               const evt = JSON.parse(line) as { t: string; n: number };
               acc += evt.t;
               setCompletion(acc);
-              setTokenCount(evt.n);
+              setTokenCount(opts.priorTokens + evt.n);
               const elapsedSec = Math.max((performance.now() - t0) / 1000, 0.05);
               setTokPerSec(Math.round(evt.n / elapsedSec));
             }
@@ -120,8 +204,43 @@ export default function PlaygroundPage() {
         setState("error");
       }
     },
-    [prompt, state, length, temp],
+    [state, length, styleIdx],
   );
+
+  const generate = useCallback(
+    (text?: string) => {
+      const input = (text ?? prompt).trim();
+      if (!input || state === "generating") return;
+      if (text !== undefined) setPrompt(text);
+      void runStream({
+        fullInput: input,
+        displayPrompt: input,
+        initialCompletion: "",
+        priorTokens: 0,
+      });
+    },
+    [prompt, state, runStream],
+  );
+
+  const continueStory = useCallback(() => {
+    const fullSoFar = (shownPrompt + completion).trim();
+    if (!fullSoFar || state === "generating") return;
+    void runStream({
+      fullInput: fullSoFar,
+      displayPrompt: shownPrompt,
+      initialCompletion: completion,
+      priorTokens: tokenCount,
+    });
+  }, [shownPrompt, completion, tokenCount, state, runStream]);
+
+  const shuffleStarters = () => {
+    const nextPage = (starterPage + 1) % Math.ceil(STORY_STARTERS.length / 4);
+    setStarterPage(nextPage);
+    const nextFirst = STORY_STARTERS[(nextPage * 4) % STORY_STARTERS.length];
+    if (state !== "generating") {
+      setPrompt(nextFirst);
+    }
+  };
 
   const stop = () => {
     abortControllerRef.current?.abort();
@@ -158,15 +277,15 @@ export default function PlaygroundPage() {
             custom={0}
             variants={reveal}
           >
-            <span className="mono-label">Interactive Studio · 24M Mamba-2 · Step 20,000</span>
-            <h1 className="play-title">Write a story.</h1>
+            <span className="mono-label">Story Completion Studio · 24M Mamba-2 · Step 20,000</span>
+            <h1 className="play-title">Begin a story.</h1>
             <p className="play-sub">
-              Pick a starter below or write your own opening line to stream live tokens directly
-              from Pebble&apos;s trained Mamba-2 weights.
+              Pebble is a story-completion model, not a chatbot. Write the first few words of a
+              sentence — or pick an opening line below — and Pebble writes what happens next.
             </p>
           </motion.div>
 
-          {/* ── Starter Prompts ────────────────────────────────────── */}
+          {/* ── Starter Prompts + Shuffle ───────────────────────────── */}
           <motion.div
             className="starter-row"
             initial="hidden"
@@ -174,19 +293,27 @@ export default function PlaygroundPage() {
             custom={1}
             variants={reveal}
           >
-            {STORY_STARTERS.map((s) => (
+            {visibleStarters.map((s) => (
               <button
                 key={s}
                 className={`starter-chip ${prompt === s ? "selected" : ""}`}
                 onClick={() => generate(s)}
                 disabled={state === "generating"}
               >
-                {s}
+                {s}…
               </button>
             ))}
+            <button
+              className="shuffle-chip"
+              onClick={shuffleStarters}
+              disabled={state === "generating"}
+              title="Load more story starters"
+            >
+              ↻ Shuffle
+            </button>
           </motion.div>
 
-          {/* ── Studio Frame (Input + Output) ──────────────────────── */}
+          {/* ── Studio Frame (Opening Line + Story Stage) ──────────── */}
           <motion.div
             className="studio"
             initial="hidden"
@@ -194,10 +321,17 @@ export default function PlaygroundPage() {
             custom={2}
             variants={reveal}
           >
-            {/* Prompt Composer */}
+            {/* Opening Line Composer */}
             <div className="studio-composer">
               <div className="studio-composer-top">
-                <span className="mono-label">Prompt</span>
+                <div className="composer-heading">
+                  <span className="mono-label" style={{ color: "var(--stone-900)" }}>
+                    Opening line
+                  </span>
+                  <span className="composer-hint">
+                    Pebble continues directly from your words
+                  </span>
+                </div>
                 {prompt && state !== "generating" && (
                   <button className="text-btn" onClick={clear}>
                     Clear
@@ -214,11 +348,30 @@ export default function PlaygroundPage() {
                     generate();
                   }
                 }}
-                placeholder="Once upon a time, a little dog..."
+                placeholder="e.g. Once upon a time, a little dog walked into..."
                 maxLength={500}
                 rows={2}
-                aria-label="Story prompt"
+                aria-label="Story opening line"
+                spellCheck={false}
+                autoComplete="off"
+                autoCorrect="off"
+                data-gramm="false"
+                data-gramm_editor="false"
+                data-enable-grammarly="false"
               />
+
+              {/* Smart Helper for Single Words / Chat Prompts */}
+              {helper && state !== "generating" && (
+                <div className="smart-tip">
+                  <span className="smart-tip-label">{helper.reason}</span>
+                  <button
+                    className="smart-tip-btn"
+                    onClick={() => generate(helper.suggestion)}
+                  >
+                    &ldquo;{helper.suggestion}…&rdquo; →
+                  </button>
+                </div>
+              )}
 
               <div className="studio-controls">
                 <div className="control-cluster">
@@ -237,15 +390,16 @@ export default function PlaygroundPage() {
                   </div>
 
                   <div className="control-pill">
-                    <span className="control-label">Temp</span>
-                    {TEMPS.map((t, i) => (
+                    <span className="control-label">Style</span>
+                    {STYLES.map((s, i) => (
                       <button
-                        key={t.label}
+                        key={s.label}
                         className="pill-opt"
-                        aria-pressed={temp === i}
-                        onClick={() => setTemp(i)}
+                        aria-pressed={styleIdx === i}
+                        onClick={() => setStyleIdx(i)}
+                        title={`Temperature ${s.temp}`}
                       >
-                        {t.label}
+                        {s.label}
                       </button>
                     ))}
                   </div>
@@ -261,7 +415,7 @@ export default function PlaygroundPage() {
                     onClick={() => generate()}
                     disabled={!prompt.trim()}
                   >
-                    Generate ↵
+                    Continue story ↵
                   </button>
                 )}
               </div>
@@ -270,13 +424,13 @@ export default function PlaygroundPage() {
             {/* Dark Ink Reading Stage */}
             <div className="studio-stage" aria-live="polite">
               <div className="studio-stage-head">
-                <span>Output · Pebble 24M</span>
+                <span>Story · Pebble 24M</span>
                 {tokenCount > 0 ? (
                   <span>
-                    {tokenCount} tokens · {tokPerSec} tok/s
+                    {tokenCount} tokens{tokPerSec > 0 ? ` · ${tokPerSec} tok/s` : ""}
                   </span>
                 ) : (
-                  <span>O(1) recurrent state</span>
+                  <span>Ready to continue</span>
                 )}
               </div>
 
@@ -297,7 +451,7 @@ export default function PlaygroundPage() {
                   {state === "done" && (
                     <div className="studio-stage-foot">
                       <span>
-                        step 20,000 · temp {TEMPS[temp].label} · {tokenCount} tok
+                        {STYLES[styleIdx].label.toLowerCase()} · {tokenCount} tokens generated
                       </span>
                       <div className="stage-actions">
                         <button className="stage-btn" onClick={copy}>
@@ -306,6 +460,9 @@ export default function PlaygroundPage() {
                         <button className="stage-btn" onClick={() => generate(shownPrompt)}>
                           Regenerate
                         </button>
+                        <button className="stage-btn highlight" onClick={continueStory}>
+                          Continue →
+                        </button>
                       </div>
                     </div>
                   )}
@@ -313,8 +470,9 @@ export default function PlaygroundPage() {
               ) : (
                 <div className="studio-empty">
                   <p>
-                    Select one of the prompts above or type an opening sentence and press{" "}
-                    <kbd>Enter</kbd>.
+                    Click <strong>Continue story ↵</strong> (or press <kbd>Enter</kbd>) to watch
+                    Pebble continue from{" "}
+                    <em>&ldquo;{prompt.trim() || STORY_STARTERS[0]}…&rdquo;</em>
                   </p>
                 </div>
               )}

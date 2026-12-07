@@ -417,9 +417,30 @@ p {
   color: var(--stone-950);
 }
 
-.starter-chip:disabled {
+.starter-chip:disabled,
+.shuffle-chip:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.shuffle-chip {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 7px 14px;
+  border-radius: 999px;
+  border: 1px dashed var(--stone-300);
+  background: transparent;
+  color: var(--stone-500);
+  transition: border-color 0.15s var(--ease), color 0.15s var(--ease), background 0.15s var(--ease);
+}
+
+.shuffle-chip:hover:not(:disabled) {
+  border-style: solid;
+  border-color: var(--stone-950);
+  background: #ffffff;
+  color: var(--stone-950);
 }
 
 .studio {
@@ -439,7 +460,50 @@ p {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-bottom: 8px;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.composer-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.composer-hint {
+  font-size: 0.78rem;
+  color: var(--stone-400);
+}
+
+.smart-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--stone-100);
+  border: 1px solid var(--stone-200);
+}
+
+.smart-tip-label {
+  font-size: 0.8125rem;
+  color: var(--stone-500);
+}
+
+.smart-tip-btn {
+  font-family: var(--font-serif);
+  font-size: 1.05rem;
+  color: var(--stone-950);
+  border-bottom: 1px solid var(--stone-950);
+  transition: opacity 0.15s;
+}
+
+.smart-tip-btn:hover {
+  opacity: 0.68;
 }
 
 .text-btn {
@@ -607,10 +671,27 @@ p {
 }
 
 .studio-empty p {
+  font-family: var(--font-sans);
+  font-size: 0.9rem;
+  line-height: 1.6;
+  color: var(--stone-400);
+  max-width: 54ch;
+}
+
+.studio-empty strong {
   font-family: var(--font-mono);
-  font-size: 0.8125rem;
-  color: var(--stone-500);
-  max-width: none;
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--stone-200);
+}
+
+.studio-empty em {
+  font-family: var(--font-serif);
+  font-size: 1.15rem;
+  font-style: italic;
+  color: var(--stone-200);
 }
 
 .studio-empty kbd {
@@ -654,6 +735,16 @@ p {
 
 .stage-btn:hover {
   color: var(--stone-50);
+}
+
+.stage-btn.highlight {
+  color: var(--stone-50);
+  padding-bottom: 2px;
+  border-bottom: 1px solid var(--stone-300);
+}
+
+.stage-btn.highlight:hover {
+  border-bottom-color: var(--stone-50);
 }
 
 .cursor {

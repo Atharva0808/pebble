@@ -301,8 +301,18 @@ export class PebbleMamba2Engine {
 
     let prevText = tokenizer.decode(allIds, true);
     let generated = 0;
+    const endsWithLetter = /[a-zA-Z]$/.test(opts.prompt);
 
     for (let step = 0; step < maxNewTokens; step++) {
+      // Prevent gluing a bare subword suffix onto a complete word at step 0 (e.g. "park" -> "parket")
+      if (step === 0 && endsWithLetter) {
+        for (let id = 0; id < this.vocabSize; id++) {
+          if (tokenizer.isAlphaContinuationToken(id)) {
+            logits[id] = -Infinity;
+          }
+        }
+      }
+
       if (repPenalty !== 1.0 && allIds.length > promptIds.length) {
         const seen = new Set<number>();
         for (let i = promptIds.length; i < allIds.length; i++) seen.add(allIds[i]);

@@ -160,6 +160,20 @@ export class PebbleWebTokenizer {
     return [BOS_ID, ...this.encode(text)];
   }
 
+  /**
+   * True if decoding this single token starts with an ASCII letter (i.e. a subword
+   * suffix like `"et"` that would glue directly onto a prompt ending in a letter,
+   * turning `"park"` into `"parket"`).
+   */
+  isAlphaContinuationToken(id: number): boolean {
+    if (SPECIAL_IDS.has(id)) return false;
+    const tok = this.idToToken[id];
+    if (!tok) return false;
+    const firstByte = charToByte.get(tok[0]);
+    if (firstByte === undefined) return false;
+    return (firstByte >= 65 && firstByte <= 90) || (firstByte >= 97 && firstByte <= 122);
+  }
+
   decode(ids: number[], skipSpecialTokens = true): string {
     const byteList: number[] = [];
     for (let i = 0; i < ids.length; i++) {
